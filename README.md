@@ -1,0 +1,5 @@
+# u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08
+[![bounty](https://make.fun/badge/u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08.svg)](https://make.fun/bounty/u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08)
+[![rank](https://make.fun/badge/u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08/Till3005/vibration-entry/rank.svg)](https://make.fun/bounty/u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08)
+
+This repository contains a Python 3.13 standard-library-only entry for the vibration trend classification and onset estimation bounty. The algorithm implements rigorous active/inactive data parsing, glitch filtering, rolling-median baseline tracking, insufficient data check rules (A, B, C), multi-feature trend shape classification (`sustained_rise`, `step_stable`, `spike_recovery`, `no_change`, `insufficient_data`), and precise onset time determination. Run via standard python3.13 invocation reading from `$MAKEFUN_INPUT_DIR` and writing to `$MAKEFUN_OUTPUT_DIR`.
