@@ -31,104 +31,133 @@ def solve():
             f.write(json.dumps(res) + "\n")
         return
 
-    # Basic stats for active/inactive separation
+    # 1. CRITICAL active-detection bugfix: Bimodal detection & fallback
     sorted_vals = sorted(values)
-    floor = sorted_vals[max(0, int(0.1 * n))]
-    median_val = sorted_vals[n // 2]
     min_val = sorted_vals[0]
-    
-    # Active threshold
-    active_thresh = max(floor * 1.5, min_val + 0.05 * max(1e-5, median_val - min_val))
-    
+    max_val = sorted_vals[-1]
+    val_range = max_val - min_val
+
+    # If the overall range is extremely narrow, or too few points, or no clear separation, treat all as active
+    # Bimodal detection: sort values, look for a large relative gap separating a bottom cluster from the rest.
+    # Let's inspect gaps between adjacent sorted values.
+    # To avoid noise-induced micro-gaps, we can bin or look at larger differences relative to val_range.
+    active_thresh = None
+    if val_range < 1e-5:
+        active_thresh = min_val - 1.0  # all active
+    else:
+        # Find maximum relative gap in the lower half of values
+        max_gap = 0.0
+        max_gap_idx = -1
+        # Consider gaps up to median
+        med_idx = n // 2
+        for i in range(max(1, int(0.05 * n)), med_idx + 1):
+            gap = sorted_vals[i] - sorted_vals[i-1]
+            # Relative gap compared to local spacing or range
+            if gap > max_gap:
+                max_gap = gap
+                max_gap_idx = i
+
+        # Is this gap significant? E.g., gap is larger than 5% of range and larger than 3 * median gap
+        # Or check if bottom cluster accounts for a large fraction (e.g. > 80%) of readings, meaning the rest is sparse, or vice-versa.
+        # Let's use a robust heuristic: if max_gap > 0.03 * val_range and max_gap_idx > 0:
+        # Check proportion of points below max_gap_idx
+        frac_bottom = max_gap_idx / n
+        if max_gap > 0.025 * val_range and 0.05 <= frac_bottom <= 0.85:
+            # Low cluster exists below max_gap_idx
+            # Threshold sits in that gap (e.g. midpoint or just above sorted_vals[max_gap_idx-1])
+            active_thresh = sorted_vals[max_gap_idx - 1] + 0.5 * max_gap
+        else:
+            # Check if there's a dense low mode vs upper readings using histogram/percentile
+            # If bottom 10% is very close to min_val and then rises smoothly, or if floor*1.5 works.
+            # But prompt says: "for a series whose values sit in a high narrow band (e.g. all values 14.4-16.4), floor*1.5 ≈ 21.7 exceeds every reading... Correct semantics: readings are 'inactive' only when the machine is off, i.e. a distinct low-amplitude mode near the series minimum. New approach: if the low cluster (values within a small margin of the minimum) accounts for the large majority of readings OR there is no clear separation between a low mode and the rest (narrow overall range), treat ALL readings as active."
+            # Let's check values near minimum: e.g. values within min_val + 0.1 * val_range
+            low_cluster_count = sum(1 for v in values if v <= min_val + 0.15 * val_range)
+            if low_cluster_count > 0.8 * n or val_range < 5.0 or (sorted_vals[int(0.1*n)] - min_val) < 0.2 * val_range:
+                # Treat ALL readings as active (threshold below min_val)
+                active_thresh = min_val - 1.0
+            else:
+                # Default threshold if some low values exist but didn't trigger gap
+                floor = sorted_vals[max(0, int(0.1 * n))]
+                median_val = sorted_vals[n // 2]
+                active_thresh = max(floor * 1.2, min_val + 0.02 * max(1e-5, median_val - min_val))
+                # If even this threshold excludes everything or leaves too few, fallback to all active
+                if sum(1 for v in values if v > active_thresh) < 15 and n >= 15:
+                    active_thresh = min_val - 1.0
+
     # Active mask and readings
     active_mask = [v > active_thresh for v in values]
     active_count = sum(active_mask)
     
-    first_active_time = timestamps[0]
-    last_active_time = timestamps[-1]
-    
     active_times = [timestamps[i] for i in range(n) if active_mask[i]]
-    if active_times:
-        span = active_times[-1] - active_times[0]
-    else:
-        span = 0.0
+    span = (active_times[-1] - active_times[0]) if active_times else 0.0
 
-    # Rule A & B checks
-    # A: Fewer than 15 active readings. Exclude low inactive readings. Count glitches during active periods.
-    # B: The last active time minus the first active time is less than 14 days.
-    
-    # Let's refine active identification with glitch removal for counting
     # Glitch filter: isolated single readings deviating significantly from local median
     filtered_active = []
     for i in range(n):
         if not active_mask[i]:
             continue
-        # check local median around i
         window_vals = [values[j] for j in range(max(0, i-3), min(n, i+4)) if active_mask[j]]
         if len(window_vals) >= 3:
             s_w = sorted(window_vals)
             loc_med = s_w[len(s_w)//2]
-            # if it's a huge spike or dip compared to local median
-            if abs(values[i] - loc_med) > 4 * (loc_med + 1.0):
-                # glitch
+            if abs(values[i] - loc_med) > 4 * (max(1.0, abs(loc_med))):
                 continue
         filtered_active.append(i)
 
     num_active_filtered = len(filtered_active)
     
     if num_active_filtered < 15 or span < 14.0:
-        # Check rule C:
-        # C. A and B do not apply, and a clear upward departure only at the very end has 2 to 5 elevated active readings after excluding glitches.
-        # But wait, rule C says "A and B do not apply". Here A or B DO apply (fewer than 15 or span < 14), so rule C doesn't trigger if A or B strictly fail due to count/span.
-        # Wait, rule C says: "A and B do not apply, and a clear upward departure only at the very end has 2 to 5 elevated active readings after excluding glitches..."
-        # If A or B apply, it's insufficient_data.
         res = {"label": "insufficient_data", "onset_time": None}
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(json.dumps(res) + "\n")
         return
 
-    # Now we have enough active readings and span >= 14 days.
-    # Let's analyze the series for trends: sustained_rise, step_stable, spike_recovery, no_change.
-    
-    # Compute rolling baseline or piecewise medians
-    # Split into chunks or compute a moving median
-    w_size = max(5, n // 20)
-    baselines = []
-    for i in range(n):
-        start_idx = max(0, i - w_size)
-        end_idx = min(n, i + w_size + 1)
-        chunk = sorted([values[j] for j in range(start_idx, end_idx) if active_mask[j]])
-        if chunk:
-            baselines.append(chunk[len(chunk)//2])
-        else:
-            baselines.append(values[i])
-
-    # Pre-change baseline (first 25% of active readings)
-    pre_indices = filtered_active[:max(6, len(filtered_active)//4)]
+    # Pre-change baseline (first 25% of active filtered readings, at least 6 points)
+    pre_count = max(6, len(filtered_active) // 4)
+    pre_indices = filtered_active[:pre_count]
     pre_vals = [values[i] for i in pre_indices]
-    pre_median = sorted(pre_vals)[len(pre_vals)//2]
-    pre_max = max(pre_vals)
+    pre_median = sorted(pre_vals)[len(pre_vals) // 2]
+
+    # 2 & 3. Noise-adaptive thresholds: estimate noise sigma from median absolute deviation (MAD) of the pre-change baseline
+    abs_devs = [abs(v - pre_median) for v in pre_vals]
+    abs_devs.sort()
+    mad = abs_devs[len(abs_devs) // 2] if abs_devs else 0.0
+    noise_sigma = 1.4826 * mad
+    if noise_sigma < 1e-5:
+        # Fallback noise estimate from differences in pre_vals or small fixed value
+        diffs = [abs(pre_vals[i] - pre_vals[i-1]) for i in range(1, len(pre_vals))]
+        if diffs:
+            diffs.sort()
+            noise_sigma = diffs[len(diffs)//2] / 0.6745
+        if noise_sigma < 1e-5:
+            noise_sigma = max(0.01, 0.05 * abs(pre_median))
+
+    # Noise margin for step / sustained rise / spike: e.g. 3.5 * noise_sigma
+    noise_margin = max(3.5 * noise_sigma, 0.05 * max(1e-5, abs(pre_median)))
+
+    # 4. Onset detection: CUSUM-style / first crossing of rolling baseline or smoothed values departing pre_median by noise margin
+    # Let's compute a rolling median or smoothed values over active filtered indices to avoid single-point false triggers
+    # Or CUSUM / first-crossing of rolling baseline
+    w_size = max(3, len(filtered_active) // 20)
     
-    # Detect departure from pre_median
+    smoothed_vals = {}
+    for idx_pos, idx in enumerate(filtered_active):
+        start_pos = max(0, idx_pos - w_size)
+        end_pos = min(len(filtered_active), idx_pos + w_size + 1)
+        chunk = sorted([values[filtered_active[j]] for j in range(start_pos, end_pos)])
+        smoothed_vals[idx] = chunk[len(chunk) // 2]
+
     onset_idx = None
-    onset_time = None
-    
-    # Noise margin
-    noise_margin = max(1.0, 0.2 * pre_median)
-    
-    # Scan for sustained rise or step or spike
-    # Let's find first point where baseline stays above pre_median + noise_margin for multiple readings
     consecutive_above = 0
     candidate_onset_idx = None
-    
-    for i in range(len(filtered_active)):
-        idx = filtered_active[i]
-        val = values[idx]
-        if val > pre_median + noise_margin:
+
+    for idx in filtered_active:
+        s_val = smoothed_vals.get(idx, values[idx])
+        if s_val > pre_median + noise_margin:
             if consecutive_above == 0:
                 candidate_onset_idx = idx
             consecutive_above += 1
-            if consecutive_above >= 4:
+            if consecutive_above >= 3:  # confirmation of departure
                 onset_idx = candidate_onset_idx
                 break
         else:
@@ -140,8 +169,6 @@ def solve():
     else:
         onset_time = timestamps[onset_idx]
         
-        # Check post-onset group requirements:
-        # "at least 6 strictly before true onset spanning at least 10 days, and at least 7 at or after onset spanning at least 14 days"
         pre_onset_active = [i for i in filtered_active if timestamps[i] < onset_time]
         post_onset_active = [i for i in filtered_active if timestamps[i] >= onset_time]
         
@@ -151,30 +178,25 @@ def solve():
         if len(pre_onset_active) < 6 or pre_span < 10.0 or len(post_onset_active) < 7 or post_span < 14.0:
             res = {"label": "insufficient_data", "onset_time": None}
         else:
-            # Distinguish spike_recovery, step_stable, sustained_rise
-            # Check post-onset behavior
             post_vals = [values[i] for i in post_onset_active]
             peak_val = max(post_vals)
             end_val = values[filtered_active[-1]]
             
-            # Did it recover?
-            # Compare end of post-onset with pre-median
-            if peak_val > pre_median + 2 * noise_margin and abs(end_val - pre_median) < noise_margin * 1.5:
-                # Recovered fully or mostly
+            # Check spike_recovery vs step_stable vs sustained_rise
+            # Spike recovery: hump rising several sigma above baseline that returns to baseline within the series (end_val close to pre_median)
+            # Step stable / sustained rise: persistent level shift exceeding ~3-4 sigma that holds to the end of the series.
+            recovered = (peak_val > pre_median + 3 * noise_sigma) and (abs(end_val - pre_median) < 2 * noise_sigma)
+            
+            if recovered:
                 res = {"label": "spike_recovery", "onset_time": onset_time}
-            elif end_val > pre_median + noise_margin:
-                # Does it keep rising or stay on plateau?
-                # Check slope of second half of post-onset
+            else:
+                # Check if sustained rise (continuing to rise in second half of post-onset) or step_stable
                 mid_post = len(post_vals) // 2
-                second_half_slope = post_vals[-1] - post_vals[mid_post]
-                if second_half_slope > noise_margin * 0.5:
+                second_half_change = post_vals[-1] - post_vals[mid_post]
+                if second_half_change > max(2 * noise_sigma, 0.15 * (peak_val - pre_median)):
                     res = {"label": "sustained_rise", "onset_time": onset_time}
                 else:
                     res = {"label": "step_stable", "onset_time": onset_time}
-            else:
-                res = {"label": "no_change", "onset_time": None}
-                onset_time = None
-                res["onset_time"] = None
 
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(res) + "\n")
